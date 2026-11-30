@@ -37,6 +37,7 @@ fn main() {
 
             swift_bridge_build::parse_bridges(bridges)
                 .write_all_concatenated(swift_bridge_out_dir(), env!("CARGO_PKG_NAME"));
+            make_cdecl_entry_points_public(&generated_code_dir());
 
             compile_swift();
 
@@ -47,6 +48,46 @@ fn main() {
                     .to_str()
                     .expect("Swift library path must be valid UTF-8")
             );
+        }
+    }
+}
+
+/// Xcode 27's `SwiftPM` internalizes non-`public` `@_cdecl` functions in
+/// release builds, so the `__swift_bridge__$…` symbols Rust links against end
+/// up local in the static library ("Undefined symbols" at link time).
+/// swift-bridge emits them as plain `func`; make every one `public`. All their
+/// parameters are pointers or imported C types, so `public` is always valid.
+#[cfg(target_os = "macos")]
+fn make_cdecl_entry_points_public(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).expect("generated Swift dir must be readable") {
+        let path = entry.expect("generated Swift dir entry").path();
+        if path.is_dir() {
+            make_cdecl_entry_points_public(&path);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("swift") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("generated Swift must be UTF-8");
+        let mut after_cdecl = false;
+        let patched: Vec<String> = source
+            .lines()
+            .map(|line| {
+                let line = if after_cdecl && line.starts_with("func ") {
+                    format!("public {line}")
+                } else {
+                    line.to_string()
+                };
+                after_cdecl = line.starts_with("@_cdecl(");
+                line
+            })
+            .collect();
+        let mut patched = patched.join("\n");
+        if source.ends_with('\n') {
+            patched.push('\n');
+        }
+        if patched != source {
+            std::fs::write(&path, patched).expect("generated Swift must be writable");
         }
     }
 }
